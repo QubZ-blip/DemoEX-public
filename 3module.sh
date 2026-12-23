@@ -537,7 +537,7 @@ import_ad ()
 { 
     media;
     python3 - "$csv" "$root/import.sh" "$DOMAIN" "$2" "$CSV_RENEW" <<'PY'
-import csv, io, pathlib, re, shlex, subprocess, sys, tempfile
+import os, csv, io, pathlib, re, shlex, subprocess, sys, tempfile
 from samba.auth import system_session
 from samba.param import LoadParm
 from samba.samdb import SamDB
@@ -570,10 +570,21 @@ def needs_renewal(u,login):
 def find(login):
     return db.search(base=base, expression="(sAMAccountName="+ldb.binary_encode(login)+")",
                      attrs=[k for k in attrs if k]+["userAccountControl","pwdLastSet","msDS-UserPasswordExpiryTimeComputed","lockoutTime","msDS-User-Account-Control-Computed","badPwdCount"])
+logins={}
+def account(row):
+    return logins[tuple(row[:2])]
 for i,row in enumerate(rows[1:],2):
     if len(row)!=10 or any(c in v for v in row for c in "\x00\n\r;") or not all(row[j] for j in (0,1,4,9)):
         sys.exit(f"Проверьте поля и пароль CSV, строка {i}")
-    login=(row[0]+"."+row[1]).lower()
+    full=(row[0]+"."+row[1]).lower()
+    login=(row[0][0]+"."+row[1]).lower()
+    if not re.fullmatch(r"[a-z0-9][.][a-z0-9_.-]{1,18}",login):
+        sys.exit(f"Недопустимый короткий логин CSV, строка {i}")
+    # Не создаём дубликат при обновлении прежнего стенда.
+    if full != login and find(full):
+        if find(login): sys.exit(f"В AD одновременно есть {full} и {login}. Проверьте обе записи.")
+        login=full
+    logins[tuple(row[:2])]=login
     if login in seen: sys.exit(f"Повтор имени в CSV, строка {i}")
     seen.add(login)
     dn=ldb.Dn(db, base)
@@ -596,7 +607,7 @@ if mode=="logins":
     print("\n".join(sorted(seen)))
     sys.exit(0)
 if mode=="sample":
-    login=(rows[1][0]+"."+rows[1][1]).lower()
+    login=account(rows[1])
     if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*",login) or not find(login):
         sys.exit("Проверьте логин первой записи CSV.")
     if int(str(find(login)[0]["badPwdCount"][0])) > 0:
@@ -622,6 +633,10 @@ if pending:
     if any(not re.fullmatch(r"[\w .-]+",r[4]) for r in pending):
         sys.exit("Название OU требует экранирования в import.sh")
     content=content.replace(required[1], 'samba-tool user add "$username" "$MODULE3_CSV_PASSWORD"')
+    # Владельца логина определяем один раз. ФИО в CSV остаётся полным.
+    match=re.findall(r'(?m)^[ \t]*username=.*$',content)
+    if len(match)!=1: sys.exit("Проверьте формирование username в import.sh на ISO")
+    content=content.replace(match[0],'    username="$IMPORT_LOGIN"')
     # samba-tool получает только поддерживаемые флаги, остальные поля — через SamDB.
     with tempfile.TemporaryDirectory() as d:
         path=pathlib.Path(d)/"users.csv"
@@ -641,9 +656,9 @@ if pending:
                 w.writerow(rows[0]); w.writerow(r)
             # Передаём десятое поле без повторного разбора пароля циклом read из import.sh.
             program="readonly MODULE3_CSV_PASSWORD="+shlex.quote(r[9])+"\n"+content
-            p=subprocess.run(["bash","-eu","-s","--",str(path)],input=program,text=True,
+            p=subprocess.run(["bash","-eu","-s","--",str(path)],input=program,text=True,env=dict(os.environ,IMPORT_LOGIN=account(r)),
                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            login=(r[0]+"."+r[1]).lower()
+            login=account(r)
             if p.returncode: sys.exit("Ошибка import.sh для "+login+" (проверьте политику паролей)")
             msg=ldb.Message(); msg.dn=find(login)[0].dn
             for key,val in zip(attrs[5:],r[5:9]):
